@@ -8,5 +8,5 @@ using DonationEventSourcing.Events;
 public interface INotificationService
 {
 	Task NotifyAsync( DonationEvent domainEvent, CancellationToken cancellationToken = default );
-	IAsyncEnumerable<string> StreamEventsAsync( CancellationToken cancellationToken = default );
+	IAsyncEnumerable<string> StreamEventsAsync( int? hours = null, CancellationToken cancellationToken = default );
 }

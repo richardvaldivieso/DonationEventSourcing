@@ -1,3 +1,4 @@
+using DonationEventSourcing.Domain;
 using DonationEventSourcing.Events;
 using DonationEventSourcing.Generators;
 using DonationEventSourcing.ReadModels;
@@ -8,6 +9,18 @@ using Marten;
 using StackExchange.Redis;
 
 var builder = WebApplication.CreateBuilder( args );
+
+//cors
+builder.Services.AddCors( options =>
+{
+	options.AddPolicy( "AllowNextJS", policy =>
+	{
+		policy.WithOrigins( "http://localhost:3000" )  // Next.js dev server
+			  .AllowAnyMethod()
+			  .AllowAnyHeader();
+
+	} );
+} );
 
 // Add Marten
 builder.Services.AddMarten( options =>
@@ -24,9 +37,16 @@ builder.Services.AddSingleton<IConnectionMultiplexer>(
 builder.Services.AddSingleton<IEventTranslator, EventTranslator>();
 builder.Services.AddSingleton<IProjectionService, RedisProjectionService>();
 builder.Services.AddScoped<IProjectionService, PostgresProjectionService>();
-builder.Services.AddSingleton<INotificationService, SseNotificationService>();
+builder.Services.AddSingleton<INotificationService>( sp =>
+{
+	var store = sp.GetRequiredService<IDocumentStore>();
+	var config = sp.GetRequiredService<IConfiguration>();
+	return new SseNotificationService( store, config );
+} );
 
 var app = builder.Build();
+
+app.UseCors( "AllowNextJS" );
 
 // Import endpoint with cancellation token
 app.MapGet( "/api/donations/import", async (
@@ -77,6 +97,7 @@ app.MapGet( "/api/donations/import", async (
 app.MapGet( "/api/donations/stream", async (
 	INotificationService notificationService,
 	HttpContext context,
+	int? hours,
 	ILogger<Program> logger ) =>
 {
 	var cancellationToken = context.RequestAborted;
@@ -90,7 +111,7 @@ app.MapGet( "/api/donations/stream", async (
 	{
 		logger.LogInformation( "SSE client connected from {RemoteIp}", context.Connection.RemoteIpAddress );
 
-		await foreach ( var message in notificationService.StreamEventsAsync( cancellationToken ) )
+		await foreach ( var message in notificationService.StreamEventsAsync( hours, cancellationToken ) )
 		{
 			await context.Response.WriteAsync( message, cancellationToken );
 			await context.Response.Body.FlushAsync( cancellationToken );
@@ -149,14 +170,14 @@ app.MapGet( "/api/donations/search", async (
 
 	var donations = string.IsNullOrWhiteSpace( query )
 		? await session.Query<DonationReadModel>()
-			.Where( d => !d.IsCancelled )
+			//.Where( d => !d.IsCancelled )
 			.OrderByDescending( d => d.CreatedAt )
-			.Take( 50 )
+			.Take( 100 )
 			.ToListAsync( cancellationToken )
 		: await session.Query<DonationReadModel>()
-			.Where( d => !d.IsCancelled && d.SearchText.Contains( query.ToLower() ) )
+			.Where( d => d.SearchText.Contains( query.ToLower() ) )
 			.OrderByDescending( d => d.CreatedAt )
-			.Take( 50 )
+			.Take( 100 )
 			.ToListAsync( cancellationToken );
 
 	return Results.Ok( donations );
@@ -263,5 +284,84 @@ app.MapGet( "/api/donations/redis/{id:guid}", async ( Guid id, IConnectionMultip
 
 	return Results.Ok( donation );
 } );
+
+// Get donation state at a specific event version
+app.MapGet( "/api/donations/{id:guid}/time-travel/{version:int}", async (
+	Guid id,
+	int version,
+	IDocumentStore store,
+	CancellationToken cancellationToken ) =>
+{
+	await using var session = store.QuerySession();
+
+	// Fetch events up to the specified version
+	var events = await session.Events
+		.FetchStreamAsync( id, version: version, token: cancellationToken );
+
+	if ( !events.Any() )
+		return Results.NotFound( new { message = "Donation not found" } );
+
+	// Rebuild state by replaying events
+	var state = new DonationState();
+	foreach ( var evt in events )
+	{
+		state = state.Apply( evt.Data );
+	}
+
+	return Results.Ok( new
+	{
+		donation_id = id,
+		version = version,
+		total_events = events.Count,
+		state = state,
+		events = events.Select( e => new
+		{
+			version = e.Version,
+			type = e.Data.GetType().Name,
+			timestamp = e.Timestamp,
+			data = e.Data
+		} )
+	} );
+} );
+
+// Get all events for a donation (for the slider)
+app.MapGet( "/api/donations/{id:guid}/timeline", async (
+	Guid id,
+	IDocumentStore store,
+	CancellationToken cancellationToken ) =>
+{
+	await using var session = store.QuerySession();
+
+	var events = await session.Events.FetchStreamAsync( id, token: cancellationToken );
+
+	if ( !events.Any() )
+		return Results.NotFound( new { message = "Donation not found" } );
+
+	return Results.Ok( new
+	{
+		donation_id = id,
+		total_versions = events.Count,
+		events = events.Select( e => new
+		{
+			version = e.Version,
+			type = e.Data.GetType().Name,
+			timestamp = e.Timestamp,
+			summary = GetEventSummary( e.Data )
+		} )
+	} );
+} );
+
+// Helper to create event summaries
+static string GetEventSummary( object eventData )
+{
+	return eventData switch
+	{
+		DonationCreated dc => $"{dc.DonorName} donated ${dc.Amount}",
+		CommentAdded ca => $"Added comment: \"{ca.Comment.Substring( 0, Math.Min( 30, ca.Comment.Length ) )}...\"",
+		DonationMadeSpecial => "Marked as special",
+		DonationCancelled dc => $"Cancelled: {dc.Reason}",
+		_ => eventData.GetType().Name
+	};
+}
 
 app.Run();

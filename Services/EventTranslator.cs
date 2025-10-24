@@ -18,9 +18,17 @@ public class EventTranslator : IEventTranslator
 			var events = new List<DonationEvent>();
 			long version = 1;
 
+			// ✅ Capture donor name from first event
+			string? donorName = null;
+
 			foreach ( var externalEvent in group.OrderBy( e => e.Timestamp ) )
 			{
-				var domainEvent = TranslateSingleEvent( externalEvent, donationId, version );
+				if ( externalEvent.EventType == "donation.created" )
+				{
+					donorName = externalEvent.Data.DonorName;
+				}
+
+				var domainEvent = TranslateSingleEvent( externalEvent, donationId, version, donorName );
 				if ( domainEvent != null )
 				{
 					events.Add( domainEvent );
@@ -38,7 +46,8 @@ public class EventTranslator : IEventTranslator
 	private DonationEvent? TranslateSingleEvent(
 		ExternalDonationEvent externalEvent,
 		Guid donationId,
-		long version )
+		long version,
+		string? donorName )
 	{
 		return externalEvent.EventType switch
 		{
@@ -59,6 +68,7 @@ public class EventTranslator : IEventTranslator
 				DonationId = donationId,
 				OccurredAt = externalEvent.Timestamp,
 				Version = version,
+				DonorName = donorName,
 				Comment = externalEvent.Data.Comment ?? "",
 				CommentType = ParseCommentType( externalEvent.Data.CommentType ),
 				DedicatedTo = externalEvent.Data.DedicatedTo
@@ -68,6 +78,7 @@ public class EventTranslator : IEventTranslator
 			{
 				DonationId = donationId,
 				OccurredAt = externalEvent.Timestamp,
+				DonorName = donorName,
 				Version = version,
 				MarkedBy = "System" // Or extract from external event
 			},
@@ -77,6 +88,7 @@ public class EventTranslator : IEventTranslator
 				DonationId = donationId,
 				OccurredAt = externalEvent.Timestamp,
 				Version = version,
+				DonorName = donorName,
 				Reason = externalEvent.Data.CancellationReason ?? "Unknown"
 			},
 
